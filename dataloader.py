@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 from sentence_transformers import SentenceTransformer
+from sklearn.decomposition import PCA
 from sklearn.preprocessing import MinMaxScaler, MultiLabelBinarizer
 from torch.utils.data import Dataset
 
@@ -47,7 +48,9 @@ class FridayForecastDataset(Dataset):
                  embeddings: np.ndarray = None, scaler: MinMaxScaler = None,
                  mlb_themes: MultiLabelBinarizer = None,
                  mlb_mentions: MultiLabelBinarizer = None,
-                 min_freq: int = 5):
+                 min_freq: int = 5,
+                 pca: PCA = None,
+                 n_pca_components: int = 32):
         assert isinstance(df.index, pd.DatetimeIndex)
         assert 'close' in features
         assert split in ('train', 'val', 'test')
@@ -102,6 +105,14 @@ class FridayForecastDataset(Dataset):
                 df['llm_summary'].fillna('').tolist(),
                 show_progress_bar=True, convert_to_tensor=False
             ).astype(np.float32)
+
+        # ── PCA compression of SBERT embeddings (384 → n_pca_components) ────
+        if pca is not None:
+            self.pca = pca
+        else:
+            self.pca = PCA(n_components=n_pca_components)
+            self.pca.fit(embeddings[:train_end])
+        embeddings = self.pca.transform(embeddings).astype(np.float32)
 
         # ── Categorical OHE: llm_themes + llm_notable_mentions ───────────────
         themes_list   = _parse_list_col(df['llm_themes'])
@@ -232,6 +243,8 @@ class MultiTickerFridayForecastDataset(Dataset):
         mlb_mentions: Optional[MultiLabelBinarizer] = None,
         min_freq: int = 5,
         test_ticker: Optional[str] = None,
+        pca: Optional[PCA] = None,
+        n_pca_components: int = 32,
     ):
         assert split in ('train', 'val', 'test')
         assert 'close' in features
@@ -283,6 +296,20 @@ class MultiTickerFridayForecastDataset(Dataset):
                     df['llm_summary'].fillna('').tolist(),
                     show_progress_bar=True, convert_to_tensor=False,
                 ).astype(np.float32)
+        # ── PCA compression of SBERT embeddings (384 → n_pca_components) ────
+        if pca is not None:
+            self.pca = pca
+        else:
+            train_embs = np.vstack([
+                ticker_embeddings[t][:ticker_meta[t]['train_end']]
+                for t in self.tickers
+            ])
+            self.pca = PCA(n_components=n_pca_components)
+            self.pca.fit(train_embs)
+        ticker_embeddings = {
+            t: self.pca.transform(emb).astype(np.float32)
+            for t, emb in ticker_embeddings.items()
+        }
         self.ticker_embeddings = ticker_embeddings
 
         # ── Per-ticker MinMaxScalers ──────────────────────────────────────────

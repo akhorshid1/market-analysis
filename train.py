@@ -213,9 +213,12 @@ def main(args):
             embeddings=embeddings, scaler=train_dataset.scaler,
             mlb_themes=train_dataset.mlb_themes,
             mlb_mentions=train_dataset.mlb_mentions,
+            pca=train_dataset.pca,
         )
         joblib.dump(train_dataset.scaler,
                     os.path.join(args.model_dir, 'scaler.joblib'))
+        joblib.dump(train_dataset.pca,
+                    os.path.join(args.model_dir, 'pca.joblib'))
     else:
         train_dataset = MultiTickerFridayForecastDataset(
             ticker_dfs, split='train', **shared,
@@ -225,10 +228,13 @@ def main(args):
             scalers=train_dataset.scalers,
             mlb_themes=train_dataset.mlb_themes,
             mlb_mentions=train_dataset.mlb_mentions,
+            pca=train_dataset.pca,
             **shared,
         )
         joblib.dump(train_dataset.scalers,
                     os.path.join(args.model_dir, 'scalers.joblib'))
+        joblib.dump(train_dataset.pca,
+                    os.path.join(args.model_dir, 'pca.joblib'))
         with open(os.path.join(args.model_dir, 'tickers.json'), 'w') as f:
             json.dump(train_dataset.tickers, f)
 
