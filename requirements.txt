@@ -1,0 +1,26 @@
+# Data fetching
+cloudscraper
+requests
+yfinance
+pandas-market-calendars
+
+# Core data
+pandas
+numpy
+
+# ML / training
+torch
+scikit-learn
+joblib
+sentence-transformers>=2.7.0  # <2.7 breaks on newer transformers (is_torch_npu_available)
+tqdm
+matplotlib
+
+# LLM sentiment (OpenAI-compatible API for LM Studio)
+openai
+
+# Serving (forecaster.py)
+fastapi
+uvicorn[standard]
+pydantic
+plotly
