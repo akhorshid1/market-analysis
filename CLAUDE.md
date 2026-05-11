@@ -7,6 +7,7 @@ A financial data collection and ML pipeline that pulls social sentiment (StockTw
 ```
 [Fetch]
   datafetcher_stocktwits.py    # StockTwits tweets + sentiment → data/stocktwits_{symbol}.csv
+  datafetcher_polymarket.py    # Polymarket monthly price-hit timeseries → data/polymarket_{symbol}.csv
   ticker_import.py             # yfinance OHLCV → DataFrame
 
 [Preprocess]
@@ -15,19 +16,46 @@ A financial data collection and ML pipeline that pulls social sentiment (StockTw
 
 [Pipeline]
   analyze_pipeline.py          # End-to-end: preprocess + LLM sentiment → data/{symbol}_analyzed.csv
+                               # --add-polymarket appends pm_up_{strike} / pm_dn_{strike} columns
+                               # --update runs full incremental refresh (StockTwits → LLM → Polymarket)
+
+[Visualization]
+  sentiment_plots.py           # Interactive Plotly dashboard: price/sentiment/Polymarket views
 
 [Model]
   transformer_models.py        # iTransformer and CNN model architectures
-  dataloader.py                # FridayForecastDataset: weekly avg close prediction windows
+  dataloader.py                # FridayForecastDataset: weekly return prediction windows
   train.py                     # Training script → models/experiment_N/
   forecaster.py                # FastAPI inference server (iTransformer)
 
 [Evaluation]
-  evaluate.ipynb               # Loads trained model, runs inference, plots actual vs predicted
-  EDA.ipynb                    # Exploratory data analysis
+  notebooks/evaluate.ipynb     # Loads trained model, runs inference, plots actual vs predicted
+  notebooks/EDA.ipynb          # Exploratory data analysis
+  notebooks/polymarket.ipynb   # Polymarket data exploration
 ```
 
 ## Data Sources
+
+### Polymarket (`datafetcher_polymarket.py`)
+Fetches monthly "what-price-will-{ticker}-hit-in-{month}-{year}" event timeseries from the Polymarket CLOB and Gamma APIs.
+
+**Ticker mapping:** `GLD→xauusd`, `SLV→xagusd`, `XLE→wti`, `BNO→wti`; stock tickers use lowercase directly (e.g. `NVDA→nvda`). Commodities have data from April 2026; stocks from November 2025.
+
+**Market types:** "reach" / "(HIGH)" questions → UP markets; "dip to" / "(LOW)" questions → DOWN markets.
+
+**`fetch_ticker_history(ticker)`** — iterates over all monthly slugs from the start date to the current month, concatenates timeseries into one DataFrame, and saves to `data/polymarket_{ticker}.csv`. Incremental: skips past months already saved; only re-fetches the current open month from its latest saved timestamp. Deduplicates on `(timestamp, token_id)`.
+
+**CLOB API constraint:** max 10-day window per request — queries are chunked automatically. 400 responses (expired markets) are silently skipped.
+
+**`outcome` column is always "Yes"** — this is the Yes token being tracked (P(event occurs)), not a resolved outcome. Price = implied probability that the strike is hit.
+
+Output: `data/polymarket_{ticker}.csv` with columns `timestamp, price, event_slug, market_slug, question, outcome, token_id, ...`
+
+```bash
+python datafetcher_polymarket.py --ticker GLD          # fetch/update GLD (xauusd)
+python datafetcher_polymarket.py --ticker NVDA         # fetch/update NVDA
+python datafetcher_polymarket.py --ticker GLD --no-save  # dry run
+```
 
 ### StockTwits (`datafetcher_stocktwits.py`)
 Fetches tweets and sentiment labels for a given ticker from `api.stocktwits.com/api/2/streams/symbol/{symbol}.json`.
@@ -116,57 +144,93 @@ python analyze_pipeline.py --symbol GLD --trading-hours-only --context-tokens 81
 python analyze_pipeline.py --symbol GLD --force          # reprocess everything
 python analyze_pipeline.py --symbol GLD --add-volume     # backfill message_volume into existing CSV
 python analyze_pipeline.py --symbol GLD --add-earnings   # backfill earnings features into existing CSV
+python analyze_pipeline.py --symbol GLD --add-polymarket # backfill Polymarket features into existing CSV
+python analyze_pipeline.py --symbol GLD --update         # full incremental refresh (see below)
 ```
+
+**`add_polymarket_features`** reads `data/polymarket_{symbol}.csv` and appends one column per strike to the analyzed CSV:
+- `pm_up_{strike}` — daily-averaged implied probability for UP (reach/HIGH) markets at that strike
+- `pm_dn_{strike}` — daily-averaged implied probability for DOWN (dip/LOW) markets at that strike
+
+Strike values come from the dollar amount in each market's question title (e.g. `pm_up_3000`, `pm_dn_2800`). All existing `pm_*` columns are dropped and rebuilt from scratch on every run.
+
+**`update_all` (`--update`)** — full incremental refresh in four steps:
+1. Fetch new StockTwits messages (`method="new"`)
+2. Run LLM sentiment analysis on new dates only
+3. Fetch Polymarket timeseries (incremental — skips closed months already saved)
+4. Rebuild all `pm_up_*` / `pm_dn_*` columns in the analyzed CSV
+
+## Visualization (`sentiment_plots.py`)
+Interactive Plotly dashboard with five views switchable via buttons. Load by running the script directly.
+
+**Views:**
+1. **Price & Sentiment** — candlestick + daily sentiment background bars (green/red/amber/grey) + message volume on secondary y-axis. Hover shows the LLM summary for each day.
+2. **Lag Correlation** — bar chart of Pearson correlation between message volume / LLM sentiment and returns at lags −7 to +7 days.
+3. **Return by Sentiment** — box plots of next-day returns grouped by LLM sentiment label.
+4. **Rolling Correlation** — 60-day rolling correlation between message volume and return, overlaid on close price.
+5. **Polymarket** *(shown only when pm_* columns exist)* — green filled area for mean upside implied probability, red filled area (mirrored below zero) for mean downside implied probability, on a secondary y-axis scaled [−1, 1].
+
+Configure the ticker by setting `ticker = "GLD"` (or any symbol) at the top of the file.
 
 ## ML Model
 
 ### Architectures (`transformer_models.py`)
-- **`iTransformerModel`** — inverted transformer: treats each variate (feature) as a token over the full sequence, capturing cross-variate relationships. Encoder-only with `pred_len=1` output.
-- **`CNNModel`** — two Conv1d layers with global average pooling, outputs a scalar.
+- **`iTransformerModel`** — inverted transformer: treats each variate (feature) as a token over the full sequence, capturing cross-variate relationships. Encoder-only; mean-pools variate embeddings and passes through a linear head to output a scalar weekly return prediction `[B, 1]`.
+- **`CNNModel`** — two Conv1d layers with global average pooling, outputs a scalar `[B, 1]`.
 
 ### Dataset (`dataloader.py`)
 **`FridayForecastDataset`** — one sample per week:
-- **X** = `window` rows ending before the week starts: numerical features + OHLCV validity mask + SBERT embeddings (`llm_summary` encoded with `paraphrase-MiniLM-L3-v2`, 384-dim) + one-hot encoded `llm_themes` and `llm_notable_mentions`. Shape `(window, n_features + 5 + 384 + n_themes + n_mentions)`. Feature layout per timestep: `[scaled_numerics | ohlcv_mask (5) | sbert_emb (384) | ohe]`.
-- **y** = mean scaled `close` across trading days only in that week
+- **X** = `window` rows ending before the week starts. Feature layout per timestep:
+  `[scaled_numerics | ohlcv_mask (5) | pm_mask (8) | pca_emb (32) | ohe]`
+- **y** = weekly return: `mean(close over trading days in week) / last_close_before_window − 1`
 - **label** = Friday date string (end of week), returned as third element from `__getitem__`
 - ISO week grouping ensures X never leaks within-week data
-- Scaler, `mlb_themes`, `mlb_mentions` all fitted on training rows only — pass from train split to val/test for consistent encoding
+- Scaler, `mlb_themes`, `mlb_mentions`, `pca` all fitted on training rows only — pass from train split to val/test for consistent encoding
 - `min_freq` (default 5) prunes OHE vocabulary to categories appearing ≥ N times in training data, ignoring unseen val/test categories
-- **OHLCV validity mask** — 5 binary columns (`open, high, low, close, volume`) appended after the scaled numerics: 1 = observed trading day, 0 = imputed zero (non-trading day). Allows the model to distinguish real price observations from filled gaps. Exposed as `self.n_ohlcv_mask` (always 5).
+- **OHLCV validity mask** — 5 binary columns (`open, high, low, close, volume`): 1 = observed trading day, 0 = imputed zero (non-trading day). Exposed as `self.n_ohlcv_mask` (always 5).
+- **Polymarket validity mask** — 8 binary columns (`pm_up1..pm_up4, pm_dn1..pm_dn4`): 1 = Polymarket probability observed for that day, 0 = NaN/missing. Missing pm columns (tickers without Polymarket data) are all-zero in both values and mask. Exposed as `self.n_pm_mask` (always 8). Uses `df.reindex(columns=PM_COLS)` — independent of the named `pm_up_{strike}` columns in the analyzed CSV.
+- **SBERT embeddings** — `llm_summary` encoded with `paraphrase-MiniLM-L3-v2` (384-dim), then compressed to 32 dims via PCA fitted on training rows only. PCA weights saved as `pca.joblib` in the model dir.
 - `self.train_df` exposes the raw (unscaled) daily DataFrame for inspection
-- `self.y_raw` — weekly mean close Series (original price scale), indexed by Friday date
+- `self.y_raw` — weekly return Series (decimal), indexed by Friday date. Series name: `weekly_return`.
+- `self.y_raw_price` — weekly mean close Series (original price scale), indexed by Friday date. Series name: `weekly_mean_close`.
+- `self.last_closes` — last valid close before each window (the return denominator), indexed by Friday date.
 - `self.y_raw_std` — weekly high-low range (`max(high) - min(low)`) across trading days in the week, original price scale. Series name: `weekly_high_low_range`.
-- `inverse_transform_close(scaled_vals)` — inverse-scales a mean prediction (shift + scale)
-- `inverse_scale_close(scaled_std)` — inverse-scales a std/spread (scale only, no shift)
+- `StandardScaler` used for numerical features (replaces the old MinMaxScaler).
 
 ### Training (`train.py`)
 ```bash
-python train.py --symbol GLD
-python train.py --symbol GLD --window 21 --epochs 50 --batch_size 64 --model_type itransformer
-python train.py --symbol GLD --model_type cnn --lr 0.0001 --min_freq 10
+python train.py --symbols GLD
+python train.py --symbols GLD --window 21 --epochs 50 --batch_size 64 --model_type itransformer
+python train.py --symbols GLD AAPL NVDA     # multi-ticker training
+python train.py --symbols GLD --model_type cnn --lr 0.0001 --min_freq 10
 ```
 
-Key flags: `--window` (default 21 ≈ 1 month), `--train_val_ratio` (default 0.9), `--model_type` (`itransformer`/`cnn`), `--min_freq` (default 5), `--batch_size` (default 32), `--epochs` (default 10).
+Key flags: `--symbols` (one or more tickers), `--window` (default 21 ≈ 1 month), `--train_val_ratio` (default 0.9), `--test_ratio` (default 0.1), `--model_type` (`itransformer`/`cnn`), `--min_freq` (default 5), `--batch_size` (default 32), `--epochs` (default 10).
 
 `llm_sentiment` is encoded numerically as `sent_num` (`bullish=1, mixed=0.5, neutral=0, bearish=-1`) and included in `FEATURES`.
 
-Each run saves to `models/experiment_N/`: weights `.pth`, `scaler.joblib`, `mlb_themes.joblib`, `mlb_mentions.joblib`, configs `.json`, arguments `.json`, loss plot `.png`. The exact CLI command is printed at the start of each run for reproducibility.
+`FEATURES` = `open, high, low, close, volume, previous_return, volatility, bullish, bearish, bull_ratio, message_volume, close_lag, sent_num`. Polymarket columns are not in `FEATURES`; they appear only in the validity mask.
+
+Each run saves to `models/experiment_N/`: weights `.pth`, `scaler.joblib` (single-ticker) or `scalers.joblib` (multi-ticker), `mlb_themes.joblib`, `mlb_mentions.joblib`, `pca.joblib`, configs `.json`, arguments `.json`, loss plot `.png`. For multi-ticker runs, `tickers.json` lists the training tickers. The exact CLI command is printed at the start of each run for reproducibility.
 
 ### Evaluation (`evaluate.ipynb`)
-Loads a saved experiment, runs **MC Dropout** probabilistic inference on train and val splits, prints MAE/RMSE, and plots results with Friday dates on the x-axis. Set `MODEL_DIR` and `SYMBOL` at the top of the notebook.
+Loads a saved experiment, runs **MC Dropout** probabilistic inference on train and val splits, prints MAE/RMSE/correlation/direction-accuracy, and plots results with Friday dates on the x-axis. Set `MODEL_DIR` and `SYMBOL` at the top of the notebook.
 
-**Inference:** `run_inference(ds, model, n_mc=100)` keeps `model.train()` active to enable dropout, runs `n_mc` forward passes, and returns:
-- `pred_mean` — mean prediction in original price scale
-- `pred_std` — MC Dropout std (model uncertainty) in original price scale
+**Inference:** `run_inference(ds, model, n_mc=N_MC)` keeps `model.train()` active to enable dropout, runs `n_mc` forward passes, and returns:
+- `pred_mean` — mean predicted weekly return (decimal) across MC samples
+- `pred_std` — MC Dropout std (model uncertainty) in return space
 - `dates` — Friday dates as a DatetimeIndex
 
-**Plot:** each subplot shows four layers:
-- Black line — actual weekly mean close (`y_raw`)
-- Black shaded band — actual intra-week high-low range (`y_raw_std`), centred on the mean close
-- Red scatter — predicted mean
-- Red shaded band — predicted ±1σ MC Dropout uncertainty
+**Metrics:** MAE and RMSE in percentage points, Pearson correlation, and direction accuracy (% of weeks where sign of prediction matches sign of actual return).
 
-Loads `scaler.joblib`, `mlb_themes.joblib`, `mlb_mentions.joblib` from the experiment directory. Falls back to re-fitting MLBs from data if the files don't exist (older experiments). Uses `SENT_MAP` and `FEATURES` imported directly from `train.py`.
+**Plot:** each subplot shows four layers:
+- Black line — actual weekly return (`y_raw * 100`)
+- Black shaded band — actual intra-week HL range as % of reference close (`y_raw_std / last_closes * 100`), centred on the return
+- Red scatter — predicted return (%)
+- Red shaded band — predicted ±1σ MC Dropout uncertainty
+- Zero-line at y=0
+
+Loads `scaler.joblib`, `mlb_themes.joblib`, `mlb_mentions.joblib`, `pca.joblib` from the experiment directory. Uses `SENT_MAP` and `FEATURES` imported directly from `train.py`.
 
 ## Environment
 No API keys required for OHLCV data (yfinance). `.env` file is no longer needed unless other Alpha Vantage integrations are in use.

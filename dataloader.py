@@ -7,8 +7,11 @@ import pandas as pd
 import torch
 from sentence_transformers import SentenceTransformer
 from sklearn.decomposition import PCA
-from sklearn.preprocessing import MinMaxScaler, MultiLabelBinarizer
+from sklearn.preprocessing import StandardScaler, MultiLabelBinarizer
 from torch.utils.data import Dataset
+
+
+PM_COLS = [f'pm_up{i}' for i in range(1, 5)] + [f'pm_dn{i}' for i in range(1, 5)]
 
 
 def _filter_by_freq(lists: list, train_end: int, min_freq: int) -> list:
@@ -43,7 +46,7 @@ class FridayForecastDataset(Dataset):
     Unknown categories in val/test are silently ignored by MultiLabelBinarizer.
     """
     def __init__(self, df: pd.DataFrame, features: List[str], window: int = 21,
-                 split: str = 'train', train_val_ratio: float = 0.9,
+                 split: str = 'train', train_val_ratio: float = 0.97,
                  test_ratio: float = 0.1, model_name: str = 'paraphrase-MiniLM-L3-v2',
                  embeddings: np.ndarray = None, scaler: MinMaxScaler = None,
                  mlb_themes: MultiLabelBinarizer = None,
@@ -83,17 +86,21 @@ class FridayForecastDataset(Dataset):
 
         # ── Numerical features ────────────────────────────────────────────────
         close_valid = df['close'].notna().to_numpy()
-        feature_vals = df[features].fillna(0.0).values.astype(np.float32)
+        feature_vals = df.reindex(columns=features).fillna(0.0).values.astype(np.float32)
 
         # ── OHLCV validity mask (1 = observed, 0 = imputed zero) ─────────────
         _ohlcv_cols = [c for c in ['open', 'high', 'low', 'close', 'volume'] if c in df.columns]
         ohlcv_mask = df[_ohlcv_cols].notna().values.astype(np.float32)
         self.n_ohlcv_mask = ohlcv_mask.shape[1]
 
+        # ── Polymarket validity mask (1 = observed, 0 = missing/imputed) ─────
+        pm_mask = df.reindex(columns=PM_COLS).notna().values.astype(np.float32)
+        self.n_pm_mask = pm_mask.shape[1]  # always 8
+
         if scaler is not None:
             self.scaler = scaler
         else:
-            self.scaler = MinMaxScaler()
+            self.scaler = StandardScaler()
             self.scaler.fit(feature_vals[:train_end])
         scaled = self.scaler.transform(feature_vals)
 
@@ -140,13 +147,14 @@ class FridayForecastDataset(Dataset):
 
         print(f"  OHE dims — themes: {themes_ohe.shape[1]}, "
               f"mentions: {mentions_ohe.shape[1]}, "
-              f"ohlcv_mask: {ohlcv_mask.shape[1]}")
+              f"ohlcv_mask: {ohlcv_mask.shape[1]}, "
+              f"pm_mask: {pm_mask.shape[1]}")
 
         # ── Build samples ─────────────────────────────────────────────────────
         high_vals = df['high'].fillna(0.0).values.astype(np.float32)
         low_vals  = df['low'].fillna(0.0).values.astype(np.float32)
 
-        xs, ys, ys_raw, ys_raw_std, dates = [], [], [], [], []
+        xs, ys, ys_raw, ys_raw_price, ys_raw_std, last_closes, dates = [], [], [], [], [], [], []
         first_win_start = None
         last_fri_row = None
         for fri_idx in target_idxs:
@@ -158,19 +166,34 @@ class FridayForecastDataset(Dataset):
             if mon_idx < window:
                 continue
 
-            x_num  = scaled[mon_idx - window: mon_idx]
-            x_mask = ohlcv_mask[mon_idx - window: mon_idx]
-            x_emb  = embeddings[mon_idx - window: mon_idx]
-            x_ohe  = ohe[mon_idx - window: mon_idx]
-            xs.append(np.hstack([x_num, x_mask, x_emb, x_ohe]))
-
             trading_idxs = [i for i in week_idxs if close_valid[i]]
             if not trading_idxs:
                 continue
-            week_closes = scaled[trading_idxs, self.close_idx]
-            ys.append(float(week_closes.mean()))
+
+            # Last valid close before the window (denominator for weekly return)
+            ref_close = 0.0
+            for ref_i in range(mon_idx - 1, max(mon_idx - window - 5, -1), -1):
+                v = feature_vals[ref_i, self.close_idx]
+                if v > 0:
+                    ref_close = v
+                    break
+            if ref_close <= 0:
+                continue
+
             raw_closes = feature_vals[trading_idxs, self.close_idx]
-            ys_raw.append(float(raw_closes.mean()))
+            weekly_return = float(raw_closes.mean() / ref_close - 1)
+
+            x_num     = scaled[mon_idx - window: mon_idx]
+            x_mask    = ohlcv_mask[mon_idx - window: mon_idx]
+            x_pm_mask = pm_mask[mon_idx - window: mon_idx]
+            x_emb     = embeddings[mon_idx - window: mon_idx]
+            x_ohe     = ohe[mon_idx - window: mon_idx]
+            xs.append(np.hstack([x_num, x_mask, x_pm_mask, x_emb, x_ohe]))
+
+            ys.append(weekly_return)
+            ys_raw.append(weekly_return)
+            ys_raw_price.append(float(raw_closes.mean()))
+            last_closes.append(ref_close)
             ys_raw_std.append(float(high_vals[trading_idxs].max() - low_vals[trading_idxs].min()))
             dates.append(fri_date)
 
@@ -188,7 +211,13 @@ class FridayForecastDataset(Dataset):
             if first_win_start is not None else df.iloc[0:0].copy()
         )
         self.y_raw = pd.Series(
-            ys_raw, index=pd.DatetimeIndex(dates), name='weekly_mean_close'
+            ys_raw, index=pd.DatetimeIndex(dates), name='weekly_return'
+        )
+        self.y_raw_price = pd.Series(
+            ys_raw_price, index=pd.DatetimeIndex(dates), name='weekly_mean_close'
+        )
+        self.last_closes = pd.Series(
+            last_closes, index=pd.DatetimeIndex(dates), name='last_close_before_week'
         )
         self.y_raw_std = pd.Series(
             ys_raw_std, index=pd.DatetimeIndex(dates), name='weekly_high_low_range'
@@ -319,8 +348,8 @@ class MultiTickerFridayForecastDataset(Dataset):
             self.scalers = {}
             for ticker, df in ticker_dfs.items():
                 train_end = ticker_meta[ticker]['train_end']
-                feat_vals = df[features].fillna(0.0).values.astype(np.float32)
-                sc = MinMaxScaler()
+                feat_vals = df.reindex(columns=features).fillna(0.0).values.astype(np.float32)
+                sc = StandardScaler()
                 sc.fit(feat_vals[:train_end])
                 self.scalers[ticker] = sc
 
@@ -367,8 +396,9 @@ class MultiTickerFridayForecastDataset(Dataset):
         _ohlcv_cols = [c for c in ['open', 'high', 'low', 'close', 'volume']
                        if c in next(iter(ticker_dfs.values())).columns]
         self.n_ohlcv_mask = len(_ohlcv_cols)
+        self.n_pm_mask = len(PM_COLS)  # always 8
 
-        xs, ys, ys_raw, ys_raw_std, dates, ticker_labels = [], [], [], [], [], []
+        xs, ys, ys_raw, ys_raw_price, ys_raw_std, last_closes, dates, ticker_labels = [], [], [], [], [], [], [], []
 
         for ticker, df in ticker_dfs.items():
             if test_ticker is not None and ticker != test_ticker:
@@ -378,10 +408,11 @@ class MultiTickerFridayForecastDataset(Dataset):
             week_to_idxs = meta['week_to_idxs']
             target_idxs  = meta['target_idxs']
 
-            feat_vals   = df[features].fillna(0.0).values.astype(np.float32)
+            feat_vals   = df.reindex(columns=features).fillna(0.0).values.astype(np.float32)
             scaled      = self.scalers[ticker].transform(feat_vals)
             close_valid = df['close'].notna().to_numpy()
             ohlcv_mask  = df[_ohlcv_cols].notna().values.astype(np.float32)
+            pm_mask     = df.reindex(columns=PM_COLS).notna().values.astype(np.float32)
             embeddings  = ticker_embeddings[ticker]
             high_vals   = df['high'].fillna(0.0).values.astype(np.float32)
             low_vals    = df['low'].fillna(0.0).values.astype(np.float32)
@@ -410,16 +441,29 @@ class MultiTickerFridayForecastDataset(Dataset):
                 if not trading_idxs:
                     continue
 
-                x_num  = scaled[mon_idx - window: mon_idx]
-                x_mask = ohlcv_mask[mon_idx - window: mon_idx]
-                x_emb  = embeddings[mon_idx - window: mon_idx]
-                x_ohe  = ohe[mon_idx - window: mon_idx]
-                xs.append(np.hstack([x_num, x_mask, x_emb, x_ohe, ticker_ohe_block]))
+                ref_close = 0.0
+                for ref_i in range(mon_idx - 1, max(mon_idx - window - 5, -1), -1):
+                    v = feat_vals[ref_i, self.close_idx]
+                    if v > 0:
+                        ref_close = v
+                        break
+                if ref_close <= 0:
+                    continue
 
-                week_closes = scaled[trading_idxs, self.close_idx]
-                ys.append(float(week_closes.mean()))
                 raw_closes = feat_vals[trading_idxs, self.close_idx]
-                ys_raw.append(float(raw_closes.mean()))
+                weekly_return = float(raw_closes.mean() / ref_close - 1)
+
+                x_num     = scaled[mon_idx - window: mon_idx]
+                x_mask    = ohlcv_mask[mon_idx - window: mon_idx]
+                x_pm_mask = pm_mask[mon_idx - window: mon_idx]
+                x_emb     = embeddings[mon_idx - window: mon_idx]
+                x_ohe     = ohe[mon_idx - window: mon_idx]
+                xs.append(np.hstack([x_num, x_mask, x_pm_mask, x_emb, x_ohe, ticker_ohe_block]))
+
+                ys.append(weekly_return)
+                ys_raw.append(weekly_return)
+                ys_raw_price.append(float(raw_closes.mean()))
+                last_closes.append(ref_close)
                 ys_raw_std.append(float(high_vals[trading_idxs].max() - low_vals[trading_idxs].min()))
                 dates.append(fri_date)
                 ticker_labels.append(ticker)
@@ -437,7 +481,13 @@ class MultiTickerFridayForecastDataset(Dataset):
         self.n_variates    = self.x.shape[2] if len(xs) > 0 else 0
 
         self.y_raw = pd.Series(
-            ys_raw, index=pd.DatetimeIndex(dates), name='weekly_mean_close'
+            ys_raw, index=pd.DatetimeIndex(dates), name='weekly_return'
+        )
+        self.y_raw_price = pd.Series(
+            ys_raw_price, index=pd.DatetimeIndex(dates), name='weekly_mean_close'
+        )
+        self.last_closes = pd.Series(
+            last_closes, index=pd.DatetimeIndex(dates), name='last_close_before_week'
         )
         self.y_raw_std = pd.Series(
             ys_raw_std, index=pd.DatetimeIndex(dates), name='weekly_high_low_range'
@@ -460,6 +510,7 @@ class MultiTickerFridayForecastDataset(Dataset):
         print(f"  OHE dims — themes: {ohe_dims[0]}, "
               f"mentions: {ohe_dims[1]}, "
               f"ohlcv_mask: {ohe_dims[2]}, "
+              f"pm_mask: {self.n_pm_mask}, "
               f"ticker_ohe: {self.n_tickers}")
 
     def __len__(self):

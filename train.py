@@ -21,7 +21,7 @@ FEATURES = [
     'open', 'high', 'low', 'close', 'volume',
     'previous_return', 'volatility',
     'bullish', 'bearish', 'bull_ratio', 'message_volume', 'close_lag',
-    'sent_num',
+    'sent_num'
 ]
 
 SENT_MAP = {'bullish': 1, 'mixed': 0.5, 'neutral': 0, 'bearish': -1}
@@ -106,15 +106,13 @@ def setup_model(dataset, args):
     return model.to(args.device)
 
 
-def _predict(model, batch_x, close_idx, model_type):
-    out = model(batch_x)
-    return out[:, 0, close_idx] if model_type == 'itransformer' else out.squeeze(1)
+def _predict(model, batch_x):
+    return model(batch_x).squeeze(1)
 
 
 def train_model(model, train_loader, val_loader, args):
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-    close_idx = train_loader.dataset.close_idx
 
     train_losses, val_losses = [], []
     best_val_loss = float('inf')
@@ -125,7 +123,7 @@ def train_model(model, train_loader, val_loader, args):
         epoch_loss = 0.0
         for batch_x, batch_y, _ in tqdm(train_loader, desc=f'Epoch {epoch+1}/{args.epochs} [train]'):
             batch_x, batch_y = batch_x.to(args.device), batch_y.to(args.device)
-            pred = _predict(model, batch_x, close_idx, args.model_type)
+            pred = _predict(model, batch_x)
             loss = criterion(pred, batch_y)
             optimizer.zero_grad()
             loss.backward()
@@ -139,7 +137,7 @@ def train_model(model, train_loader, val_loader, args):
         with torch.no_grad():
             for batch_x, batch_y, _ in tqdm(val_loader, desc=f'Epoch {epoch+1}/{args.epochs} [val]'):
                 batch_x, batch_y = batch_x.to(args.device), batch_y.to(args.device)
-                pred = _predict(model, batch_x, close_idx, args.model_type)
+                pred = _predict(model, batch_x)
                 val_loss += criterion(pred, batch_y).item()
         val_loss /= len(val_loader)
         val_losses.append(val_loss)

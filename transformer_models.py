@@ -12,14 +12,11 @@ class iTransformerModel(nn.Module):
         super(iTransformerModel, self).__init__()
 
         self.seq_len = configs.get('seq_len')
-        self.pred_len = configs.get('pred_len')
         self.use_norm = configs.get('use_norm')
         self.dropout = nn.Dropout(p=configs.get('dropout'))
 
-        # Embedding
         self.value_embedding = nn.Linear(configs.get('seq_len'), configs.get('d_model'))
 
-        # Encoder-only architecture
         self.encoder = Encoder(
             [
                 EncoderLayer(
@@ -37,36 +34,21 @@ class iTransformerModel(nn.Module):
             ],
             norm_layer=torch.nn.LayerNorm(configs.get('d_model'))
         )
-        self.projector = nn.Linear(configs.get('d_model'), self.pred_len, bias=True)
+        self.return_head = nn.Linear(configs.get('d_model'), 1)
 
-    def forecast(self, x_enc):
+    def forward(self, x_enc):
         if self.use_norm:
             means = x_enc.mean(1, keepdim=True).detach()
             x_enc = x_enc - means
             stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
             x_enc /= stdev
 
-        _, _, N = x_enc.shape  # B L N
-
-        # B L N -> B N E
-        enc_out = self.value_embedding(x_enc.permute(0, 2, 1))
+        enc_out = self.value_embedding(x_enc.permute(0, 2, 1))  # [B, N, d_model]
         enc_out = self.dropout(enc_out)
+        enc_out, _ = self.encoder(enc_out, attn_mask=None)
 
-        # B N E -> B N E
-        enc_out, attns = self.encoder(enc_out, attn_mask=None)
-
-        # B N E -> B N S -> B S N
-        dec_out = self.projector(enc_out).permute(0, 2, 1)[:, :, :N]
-
-        if self.use_norm:
-            dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-            dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-
-        return dec_out, attns
-
-    def forward(self, x_enc):
-        dec_out, attns = self.forecast(x_enc)
-        return dec_out[:, -self.pred_len:, :]  # [B, L, D]
+        enc_pooled = enc_out.mean(dim=1)  # [B, d_model] — mean pool over variates
+        return self.return_head(enc_pooled)  # [B, 1]
 
 
 class Encoder(nn.Module):
