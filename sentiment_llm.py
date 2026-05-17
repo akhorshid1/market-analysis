@@ -4,7 +4,7 @@ import json
 import re
 
 import pandas as pd
-from openai import BadRequestError, OpenAI
+from openai import APITimeoutError, BadRequestError, OpenAI
 from tqdm import tqdm
 
 CHUNK_PROMPT = """\
@@ -79,8 +79,9 @@ class SentimentAnalyzer:
         context_tokens: int = 4096,
         chars_per_token: float = 2.5,
         response_reserve_tokens: int = 600,
+        timeout: float | None = 120,
     ):
-        self.client = OpenAI(base_url=base_url, api_key="lm-studio")
+        self.client = OpenAI(base_url=base_url, api_key="lm-studio", timeout=timeout)
         self.model = model
         self._context_tokens = context_tokens
         self._response_reserve_tokens = response_reserve_tokens
@@ -99,6 +100,7 @@ class SentimentAnalyzer:
                     model=self.model,
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.2,
+                    max_tokens=self._response_reserve_tokens,
                 )
                 break
             except BadRequestError as e:
@@ -115,6 +117,14 @@ class SentimentAnalyzer:
                     (n_ctx - self._response_reserve_tokens) * self.chars_per_token
                 )
                 prompt = _trim_prompt_content(prompt, safe_chars)
+            except APITimeoutError:
+                if attempt > 0:
+                    raise
+                # Trim the prompt by half and shrink future chunk sizes to match
+                new_chars = len(prompt) // 2
+                prompt = _trim_prompt_content(prompt, new_chars)
+                self.chars_per_token *= 0.6
+                self._recompute_chunk_sizes()
 
         # Refine calibration from actual token usage on success
         if response.usage and response.usage.prompt_tokens:
@@ -281,6 +291,8 @@ if __name__ == "__main__":
                              "lower = more conservative, fewer tokens per chunk)")
     parser.add_argument("--text-col", type=str, default="text",
                         help="Name of the text column in the input CSV (default: text)")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="Request timeout in seconds (default: none — local models can be slow)")
     args = parser.parse_args()
 
     df = pd.read_csv(args.input, index_col=0, parse_dates=True)
@@ -290,6 +302,7 @@ if __name__ == "__main__":
         model=args.model,
         context_tokens=args.context_tokens,
         chars_per_token=args.chars_per_token,
+        timeout=args.timeout,
     )
     results = analyzer.analyze_dataframe(df, text_col=args.text_col)
 

@@ -10,7 +10,7 @@ from ticker_import import get_earnings_features, get_ticker
 class Forecaster:
     def __init__(self, ticker):
         self.ticker = ticker
-        self.data_location = f'data/stocktwits_{self.ticker}.csv'
+        self.data_location = f'data/stocktwits/{self.ticker}.csv'
 
     def clean_tweet_table(self, trading_hours_only=False):
         df = pd.read_csv(self.data_location)
@@ -58,7 +58,12 @@ class Forecaster:
         df_ticker.drop(columns=['date_str'], errors='ignore', inplace=True)
         df_ticker = df_ticker.sort_values(by='date')
 
-        df_merged = pd.merge(df_daily, df_ticker, how='left', on='date')
+        # Expand to every calendar day in range, not just days with tweets
+        date_min = df_daily['date'].min()
+        date_max = df_daily['date'].max()
+        date_spine = pd.DataFrame({'date': pd.date_range(date_min, date_max, freq='D').date})
+        df_merged = pd.merge(date_spine, df_daily, how='left', on='date')
+        df_merged = pd.merge(df_merged, df_ticker, how='left', on='date')
         df_merged = df_merged.sort_values(by='date').reset_index(drop=True)
 
         # For non-trading days (weekends/holidays), carry forward the last known values
@@ -91,6 +96,6 @@ if __name__ == "__main__":
     forecaster = Forecaster(args.symbol)
     df = forecaster.generate_newest_dataframe(trading_hours_only=args.trading_hours_only)
 
-    output_path = args.output or f'data/preprocessed_{args.symbol}.csv'
+    output_path = args.output or f'data/analyzed/{args.symbol}_preprocessed.csv'
     df.to_csv(output_path)
     print(f"Saved {len(df)} rows to {output_path}")

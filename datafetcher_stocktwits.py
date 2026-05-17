@@ -25,9 +25,9 @@ import cloudscraper
 
 def get_ticker_tweets(symbol, method="new"):
     FIELDS = ['symbol', 'message', 'sentiment', 'datetime', 'user', 'message_id']
-    FOLDER = 'data/'
+    FOLDER = 'data/stocktwits/'
     os.makedirs(FOLDER, exist_ok=True)
-    FILE_NAME = FOLDER + 'stocktwits_' + symbol + '.csv'
+    FILE_NAME = FOLDER + symbol + '.csv'
     token = 0
     access_token = ['']
 

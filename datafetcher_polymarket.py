@@ -6,7 +6,7 @@ from tqdm import tqdm
 
 class DataFetcher():
     def __init__(self,
-                 path='data/'):
+                 path='data/polymarket/'):
         self.path = path
 
     @staticmethod
@@ -305,7 +305,7 @@ class DataFetcher():
         current_month = pd.Timestamp.now().replace(day=1)
         months = pd.date_range(start, current_month, freq="MS")
 
-        out_path = os.path.join(self.path, f"polymarket_{ticker.upper()}.csv")
+        out_path = os.path.join(self.path, f"{ticker.upper()}.csv")
 
         # Load existing data and build a per-event_slug latest-timestamp index
         existing_df = pd.DataFrame()
@@ -376,7 +376,7 @@ if __name__ == "__main__":
     import argparse
 
     _script_dir = os.path.dirname(os.path.abspath(__file__))
-    _default_output = os.path.join(_script_dir, "data")
+    _default_output = os.path.join(_script_dir, "data", "polymarket")
 
     parser = argparse.ArgumentParser(description="Fetch Polymarket monthly timeseries for a ticker")
     parser.add_argument("--ticker", type=str, required=True,

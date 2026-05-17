@@ -173,7 +173,7 @@ def main(args):
     # ── Load all ticker DataFrames ────────────────────────────────────────────
     ticker_dfs = {}
     for symbol in args.symbols:
-        data_path = f'data/{symbol}_analyzed.csv'
+        data_path = f'data/analyzed/{symbol}.csv'
         df = pd.read_csv(data_path, index_col=0, parse_dates=True)
         df['sent_num'] = df['llm_sentiment'].map(SENT_MAP).fillna(0)
         ticker_dfs[symbol] = df

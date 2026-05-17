@@ -1,3 +1,4 @@
+import os
 import re
 
 import pandas as pd
@@ -6,16 +7,17 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 # --- 1. Load & clean ---
-ticker = "NVDA"
-df = pd.read_csv(f"data/{ticker}_analyzed.csv")
+ticker = "GLD"
+df = pd.read_csv(f"data/analyzed/{ticker}.csv")
 df["date"] = pd.to_datetime(df["date"])
 df = df.sort_values("date").reset_index(drop=True)
 df["llm_sentiment"] = df["llm_sentiment"].replace({"bearish, bullish": "mixed"})
 
-# df_all: every day including non-trading (for sentiment bars, volume, Polymarket)
+# df_all: every row in the analyzed CSV, including non-trading days
+# (close is NaN on weekends/holidays — those get sentiment bars but no candlestick)
 df_all = df.copy()
 
-# df: trading days only (close observed) — for candlestick and return analysis
+# df: trading days only (real OHLCV observed) — candlestick, returns, correlations
 df = df[df["close"].notna()].copy().reset_index(drop=True)
 df["return"] = df["close"].pct_change()
 df["next_return"] = df["return"].shift(-1)
@@ -66,6 +68,36 @@ if has_pm:
     df_all["pm_mean_up"] = df_all[pm_up_cols].mean(axis=1)
     df_all["pm_mean_dn"] = df_all[pm_dn_cols].mean(axis=1) if pm_dn_cols else np.nan
 
+# --- Polymarket hourly data (higher resolution for PM panel) ---
+_pm_raw_path = f"data/polymarket/{ticker}.csv"
+df_pm_hourly = pd.DataFrame()
+if has_pm and os.path.exists(_pm_raw_path):
+    _pm_raw = pd.read_csv(_pm_raw_path, parse_dates=["timestamp"])
+    _pm_raw["timestamp"] = pd.to_datetime(_pm_raw["timestamp"], utc=True).dt.tz_localize(None)
+
+    def _pm_direction(q):
+        return "dn" if ("dip" in str(q).lower() or "(low)" in str(q).lower()) else "up"
+
+    _pm_raw["direction"] = _pm_raw["question"].apply(_pm_direction)
+    _pm_hourly = (
+        _pm_raw.groupby(["timestamp", "direction"])["price"]
+        .mean()
+        .unstack("direction")
+        .rename(columns={"up": "pm_mean_up", "dn": "pm_mean_dn"})
+        .reset_index()
+        .rename(columns={"timestamp": "date"})
+    )
+    df_pm_hourly = _pm_hourly.sort_values("date").reset_index(drop=True)
+
+# --- Polymarket volume data ---
+_volume_path = f"data/polymarket_volume/{ticker}.csv"
+has_volume = os.path.exists(_volume_path)
+if has_volume:
+    df_volume = pd.read_csv(_volume_path, parse_dates=["date"])
+    df_volume = df_volume.sort_values("date").reset_index(drop=True)
+else:
+    df_volume = pd.DataFrame()
+
 SENT_COLORS = {
     "bullish": "rgba(40,160,70,0.55)",
     "bearish": "rgba(200,50,50,0.55)",
@@ -81,13 +113,31 @@ SENT_SOLID = {
 }
 
 
-def create_unified_dashboard(df, df_all):
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
+def create_unified_dashboard(df, df_all, df_volume, has_volume):
+    show_volume_panel = has_pm and has_volume
+
+    # Equal 50/50 split between PM and whale panels, with spacing between.
+    VSPACING  = 0.06
+    RH_MAIN   = 0.50
+    RH_VOL  = 0.50
+    avail     = 1.0 - VSPACING
+    VOL_DOM = [0,                           RH_VOL * avail]         # [0,    0.47]
+    MAIN_DOM  = [RH_VOL * avail + VSPACING, 1.0]                      # [0.53, 1.0]
+
+    if show_volume_panel:
+        fig = make_subplots(
+            rows=2, cols=1,
+            specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+            shared_xaxes=True,
+            row_heights=[RH_MAIN, RH_VOL],
+            vertical_spacing=VSPACING,
+        )
+    else:
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+
     trace_counts = []
 
     # VIEW 1: Candlestick + Sentiment background + Message Volume
-    # Sentiment bars span all days (including weekends/holidays);
-    # candlestick and close line use trading days only.
     _y_lo = df["low"].min() * 0.97
     _y_hi = df["high"].max() * 1.03
     fig.add_trace(go.Bar(
@@ -166,10 +216,7 @@ def create_unified_dashboard(df, df_all):
         secondary_y=True)
     trace_counts.append(2)
 
-    # VIEW 5: Polymarket
-    # Filled areas = mean implied probability across all UP/DN strikes.
-    # Dashed lines = nearest-to-money strikes (near1 = closest, near2 = 2nd closest).
-    # Green above zero = upside bets; red below zero = downside bets (mirrored).
+    # VIEW 5: Polymarket (row 1) + Volume panel (row 2)
     if has_pm:
         fig.add_trace(go.Scatter(
             x=df["date"], y=df["close"],
@@ -177,26 +224,73 @@ def create_unified_dashboard(df, df_all):
             line=dict(color="black", width=1.5),
         ), secondary_y=False)
 
+        # Use hourly resolution if available, fall back to daily
+        _pm_src = df_pm_hourly if not df_pm_hourly.empty else df_all
+        _pm_hover_fmt = "%{x|%Y-%m-%d %H:%M}" if not df_pm_hourly.empty else "%{x|%Y-%m-%d}"
+
         fig.add_trace(go.Scatter(
-            x=df_all["date"], y=df_all["pm_mean_up"],
+            x=_pm_src["date"], y=_pm_src["pm_mean_up"],
             name="PM Upside (mean)",
             fill="tozeroy",
-            line=dict(color="rgba(40,160,70,1)", width=1.5),
-            fillcolor="rgba(40,160,70,0.25)",
-            hovertemplate="%{x|%Y-%m-%d}  Upside mean: %{y:.3f}<extra></extra>",
+            line=dict(color="rgba(40,160,70,1)", width=1.0),
+            fillcolor="rgba(40,160,70,0.20)",
+            hovertemplate=_pm_hover_fmt + "  Upside: %{y:.3f}<extra></extra>",
         ), secondary_y=True)
 
         fig.add_trace(go.Scatter(
-            x=df_all["date"], y=-df_all["pm_mean_dn"],
+            x=_pm_src["date"], y=-_pm_src["pm_mean_dn"],
             name="PM Downside (mean)",
             fill="tozeroy",
-            line=dict(color="rgba(200,50,50,1)", width=1.5),
-            fillcolor="rgba(200,50,50,0.25)",
-            customdata=df_all["pm_mean_dn"],
-            hovertemplate="%{x|%Y-%m-%d}  Downside mean: %{customdata:.3f}<extra></extra>",
+            line=dict(color="rgba(200,50,50,1)", width=1.0),
+            fillcolor="rgba(200,50,50,0.20)",
+            customdata=_pm_src["pm_mean_dn"],
+            hovertemplate=_pm_hover_fmt + "  Downside: %{customdata:.3f}<extra></extra>",
         ), secondary_y=True)
 
-        trace_counts.append(3)
+        pm_trace_count = 3
+
+        # Volume panel (row 2) — only added when both PM and volume data exist
+        vol_trace_count = 0
+        if show_volume_panel:
+            dw = df_all[["date"]].merge(df_volume, on="date", how="left")
+
+            fig.add_trace(go.Bar(
+                x=dw["date"], y=dw["net_flow_up"],
+                name="Net Flow UP",
+                marker_color="rgba(40,160,70,0.65)",
+                hovertemplate="%{x|%Y-%m-%d}  Net flow UP: $%{y:,.0f}<extra></extra>",
+            ), row=2, col=1, secondary_y=False)
+
+            fig.add_trace(go.Bar(
+                x=dw["date"], y=-dw["net_flow_dn"],
+                name="Net Flow DN",
+                marker_color="rgba(200,50,50,0.65)",
+                customdata=dw["net_flow_dn"],
+                hovertemplate="%{x|%Y-%m-%d}  Net flow DN: $%{customdata:,.0f}<extra></extra>",
+            ), row=2, col=1, secondary_y=False)
+
+            fig.add_trace(go.Scatter(
+                x=dw["date"], y=dw["trade_count_up"],
+                name="Trade Count UP",
+                line=dict(color="rgba(40,160,70,1)", width=1.5, dash="dot"),
+                hovertemplate="%{x|%Y-%m-%d}  Trades UP: %{y}<extra></extra>",
+            ), row=2, col=1, secondary_y=True)
+
+            fig.add_trace(go.Scatter(
+                x=dw["date"], y=dw["trade_count_dn"],
+                name="Trade Count DN",
+                line=dict(color="rgba(200,50,50,1)", width=1.5, dash="dot"),
+                hovertemplate="%{x|%Y-%m-%d}  Trades DN: %{y}<extra></extra>",
+            ), row=2, col=1, secondary_y=True)
+
+            vol_trace_count = 4
+
+            fig.update_layout(
+                yaxis3=dict(title="Net Flow (USDC)", autorange=True),
+                yaxis4=dict(title="Trade Count", autorange=True),
+            )
+
+        trace_counts.append(pm_trace_count + vol_trace_count)
 
     # --- Visibility & button config ---
     total_traces = sum(trace_counts)
@@ -210,7 +304,7 @@ def create_unified_dashboard(df, df_all):
     ]
     if has_pm:
         btn_cfg.append(
-            ("Polymarket", "Date", "Price ($)", "Implied Probability", True, False, [-1, 1], "date")
+            ("Polymarket", "Date", "Price ($)", "Implied Probability", False, False, [-1, 1], "date")
         )
 
     buttons = []
@@ -234,13 +328,38 @@ def create_unified_dashboard(df, df_all):
             relayout["yaxis2.range"] = y2_rng
             relayout["yaxis2.autorange"] = False
 
+        # When volume panel exists, expand/collapse it depending on the view
+        if show_volume_panel:
+            is_pm_view = label == "Polymarket"
+            if is_pm_view:
+                relayout.update({
+                    "yaxis.domain":    MAIN_DOM,
+                    "yaxis2.domain":   MAIN_DOM,
+                    "yaxis3.domain":   VOL_DOM,
+                    "yaxis3.visible":  True,
+                    "yaxis3.autorange": True,
+                    "yaxis4.domain":   VOL_DOM,
+                    "yaxis4.visible":  True,
+                    "yaxis4.autorange": True,
+                })
+            else:
+                relayout.update({
+                    "yaxis.domain":   [0, 1],
+                    "yaxis2.domain":  [0, 1],
+                    "yaxis3.domain":  [0, 0.001],
+                    "yaxis3.visible": False,
+                    "yaxis4.domain":  [0, 0.001],
+                    "yaxis4.visible": False,
+                })
+
         buttons.append(dict(label=label, method="update", args=[{"visible": vis}, relayout]))
         curr_idx += count
 
     for i in range(total_traces):
         fig.data[i].visible = (i < trace_counts[0])
 
-    fig.update_layout(
+    # Collapse volume panel on initial load (Price & Sentiment is the first view)
+    initial_layout = dict(
         updatemenus=[dict(
             type="buttons",
             direction="right",
@@ -250,14 +369,22 @@ def create_unified_dashboard(df, df_all):
             buttons=buttons,
         )],
         plot_bgcolor="white",
-        height=700,
+        height=900,
         hoverlabel=dict(align="left", font_size=12, namelength=-1),
         title=f"{ticker} — Price & Sentiment",
         xaxis_title="Date",
         yaxis_title="Price ($)",
         yaxis2_title="Message Volume",
     )
+    if show_volume_panel:
+        initial_layout.update({
+            "yaxis":  dict(domain=[0, 1]),
+            "yaxis2": dict(domain=[0, 1]),
+            "yaxis3": dict(domain=[0, 0.001], visible=False),
+            "yaxis4": dict(domain=[0, 0.001], visible=False),
+        })
 
+    fig.update_layout(**initial_layout)
     fig.update_xaxes(showgrid=True, gridcolor="#eee")
     fig.update_yaxes(showgrid=True, gridcolor="#eee", zeroline=True,
                      zerolinecolor="#aaa", zerolinewidth=1)
@@ -266,5 +393,6 @@ def create_unified_dashboard(df, df_all):
 
 
 if __name__ == "__main__":
-    dashboard = create_unified_dashboard(df, df_all)
+    dashboard = create_unified_dashboard(df, df_all, df_volume, has_volume)
+
     dashboard.show()

@@ -28,8 +28,8 @@ def run_pipeline(
     trading_hours_only: bool = False,
     base_url: str = "http://localhost:1234/v1",
     model: str = "local-model",
-    context_tokens: int = 4096,
-    chars_per_token: float = 3.0,
+    context_tokens: int = 32768,
+    chars_per_token: float = 4.0,
     force: bool = False,
 ):
     # ── Step 1: Preprocess ────────────────────────────────────────────────────
@@ -90,12 +90,7 @@ def run_pipeline(
         print("      All days already processed.")
         return pd.read_csv(output_path, index_col=0, parse_dates=True)
 
-    analyzer = SentimentAnalyzer(
-        base_url=base_url,
-        model=model,
-        context_tokens=context_tokens,
-        chars_per_token=chars_per_token,
-    )
+    analyzer = None  # lazily initialised on first row that has tweet text
 
     output_exists = os.path.exists(output_path)
     pbar = tqdm(pending.iterrows(), total=len(pending), desc="Analyzing days")
@@ -104,17 +99,33 @@ def run_pipeline(
             date_str = str(date)[:10]
             pbar.set_description(f"Analyzing {date_str}")
 
-            analysis = analyzer.analyze_text(str(row["text"]))
-            sentiment = analysis.get("sentiment") or "n/a"
-            summary = analysis.get("summary") or ""
-            tqdm.write(f"  {date_str}  [{sentiment}]  {summary}")
-
+            text = row.get("text")
             record = row.to_frame().T.drop(columns=["text"], errors="ignore").copy()
-            record["llm_sentiment"] = sentiment if sentiment != "n/a" else None
-            record["llm_summary"] = analysis.get("summary")
-            record["llm_themes"] = str(analysis.get("themes", []))
-            record["llm_notable_mentions"] = str(analysis.get("notable_mentions", []))
             record.index.name = "date"
+
+            if pd.isna(text) or str(text).strip() == "":
+                # No tweets for this day — write row with null LLM columns, skip LLM call
+                record["llm_sentiment"] = None
+                record["llm_summary"] = None
+                record["llm_themes"] = None
+                record["llm_notable_mentions"] = None
+                tqdm.write(f"  {date_str}  [no tweets]")
+            else:
+                if analyzer is None:
+                    analyzer = SentimentAnalyzer(
+                        base_url=base_url,
+                        model=model,
+                        context_tokens=context_tokens,
+                        chars_per_token=chars_per_token,
+                    )
+                analysis = analyzer.analyze_text(str(text))
+                sentiment = analysis.get("sentiment") or "n/a"
+                summary = analysis.get("summary") or ""
+                tqdm.write(f"  {date_str}  [{sentiment}]  {summary}")
+                record["llm_sentiment"] = sentiment if sentiment != "n/a" else None
+                record["llm_summary"] = analysis.get("summary")
+                record["llm_themes"] = str(analysis.get("themes", []))
+                record["llm_notable_mentions"] = str(analysis.get("notable_mentions", []))
 
             record.to_csv(output_path, mode="a", header=not output_exists)
             output_exists = True
@@ -205,7 +216,7 @@ def add_polymarket_features(symbol: str, output_path: str, pm_path: str = None):
     Values are daily-averaged implied probabilities. All existing pm_* columns
     are replaced on every run.
     """
-    pm_path = pm_path or f"data/polymarket_{symbol}.csv"
+    pm_path = pm_path or f"data/polymarket/{symbol}.csv"
 
     if not os.path.exists(output_path):
         print(f"File not found: {output_path}")
@@ -266,13 +277,84 @@ def add_polymarket_features(symbol: str, output_path: str, pm_path: str = None):
     print(f"  DOWN strikes ({len(dn_cols)}): {[c.split('_')[-1] for c in dn_cols]}")
 
 
+def fill_date_gaps(symbol: str, output_path: str):
+    """
+    Retroactively add a row for every calendar date between the first and last
+    StockTwits date that is missing from the analyzed CSV.
+
+    Missing rows get OHLCV data from yfinance (forward-filled for non-trading
+    days) and NaN for all tweet / LLM columns — no sentiment analysis is run.
+    Run --add-polymarket afterwards if you want pm_* columns filled in too.
+    """
+    if not os.path.exists(output_path):
+        print(f"File not found: {output_path}")
+        return
+
+    from ticker_import import get_ticker, get_earnings_features
+
+    existing = pd.read_csv(output_path, index_col=0, parse_dates=True)
+    existing.index = pd.to_datetime(existing.index).normalize()
+
+    st_path = f"data/stocktwits/{symbol}.csv"
+    if not os.path.exists(st_path):
+        print(f"StockTwits file not found: {st_path}")
+        return
+
+    st_dates = pd.to_datetime(
+        pd.read_csv(st_path, usecols=["datetime"])["datetime"]
+    ).dt.normalize()
+    date_min, date_max = st_dates.min(), st_dates.max()
+
+    full_range = pd.date_range(date_min, date_max, freq="D")
+    missing = full_range.difference(existing.index)
+    if missing.empty:
+        print(f"No missing dates — {output_path} already covers the full range.")
+        return
+
+    print(f"Found {len(missing)} missing dates — fetching OHLCV from yfinance...")
+
+    # Reindex yfinance to every calendar day.
+    # Raw OHLCV stays NaN on non-trading days (matches preprocessing.py behavior —
+    # sentiment_plots uses close.notna() to isolate real trading days for the candlestick).
+    # Only forward-fill derived per-day features, same as process_daily_data does.
+    ohlcv = get_ticker(symbol)
+    ohlcv["date"] = pd.to_datetime(ohlcv["date"]).dt.normalize()
+    ohlcv = ohlcv.set_index("date").drop(columns=["date_str"], errors="ignore")
+    ohlcv_daily = ohlcv.reindex(full_range)
+    for col in ["previous_return", "volatility"]:
+        if col in ohlcv_daily.columns:
+            ohlcv_daily[col] = ohlcv_daily[col].ffill()
+
+    # close_lag = last traded close before each date (ffill over NaN weekends, then shift)
+    ohlcv_daily["close_lag"] = ohlcv_daily["close"].ffill().shift(1)
+
+    new_rows = ohlcv_daily.reindex(missing).copy()
+
+    # Earnings features
+    try:
+        earnings = get_earnings_features(symbol, missing)
+        earnings.index = pd.to_datetime(earnings.index).normalize()
+        new_rows = new_rows.join(earnings, how="left")
+    except Exception as e:
+        print(f"  Warning: could not fetch earnings features ({e})")
+
+    # Align columns to existing CSV (tweet/LLM/pm columns become NaN)
+    new_rows = new_rows.reindex(columns=existing.columns)
+    new_rows.index.name = "date"
+
+    combined = pd.concat([existing, new_rows]).sort_index()
+    combined.to_csv(output_path)
+    print(f"Added {len(missing)} rows. {output_path} now has {len(combined)} rows "
+          f"({combined.index.min().date()} → {combined.index.max().date()}).")
+
+
 def update_all(
     symbol: str,
     output_path: str,
     base_url: str = "http://localhost:1234/v1",
     model: str = "local-model",
-    context_tokens: int = 4096,
-    chars_per_token: float = 3.0,
+    context_tokens: int = 32768,
+    chars_per_token: float = 4.0,
     trading_hours_only: bool = False,
 ):
     """
@@ -281,20 +363,22 @@ def update_all(
       2. Run LLM sentiment analysis on new days
       3. Fetch new Polymarket timeseries
       4. Rebuild pm_up_*/pm_dn_* columns in the analyzed CSV
+      5. Fetch Polymarket volume data (all markets)
     """
     from datafetcher_stocktwits import get_ticker_tweets
     from datafetcher_polymarket import DataFetcher
+    from datafetcher_polymarket_volume import fetch_volume_activity
 
     print(f"\n{'='*60}")
     print(f"  Updating {symbol}")
     print(f"{'='*60}\n")
 
     # 1. StockTwits — fetch new messages since last saved
-    print(f"[1/4] Fetching new StockTwits messages for {symbol}...")
+    print(f"[1/5] Fetching new StockTwits messages for {symbol}...")
     get_ticker_tweets(symbol, method="new")
 
     # 2. LLM pipeline — process only new dates
-    print(f"\n[2/4] Running LLM analysis for new {symbol} dates...")
+    print(f"\n[2/5] Running LLM analysis for new {symbol} dates...")
     run_pipeline(
         symbol=symbol,
         output_path=output_path,
@@ -307,12 +391,19 @@ def update_all(
     )
 
     # 3. Polymarket — incremental fetch (skips closed months already saved)
-    print(f"\n[3/4] Fetching Polymarket data for {symbol}...")
+    print(f"\n[3/5] Fetching Polymarket data for {symbol}...")
     DataFetcher().fetch_ticker_history(symbol, save=True)
 
     # 4. Rebuild pm_* columns in the analyzed CSV
-    print(f"\n[4/4] Updating Polymarket features in {output_path}...")
+    print(f"\n[4/5] Updating Polymarket features in {output_path}...")
     add_polymarket_features(symbol, output_path)
+
+    # 5. Volume — fetch trade flow for all markets
+    print(f"\n[5/5] Fetching Polymarket volume data for {symbol}...")
+    try:
+        fetch_volume_activity(symbol, save=True)
+    except FileNotFoundError as e:
+        print(f"  Skipped — {e}")
 
     print(f"\nDone. {symbol} is up to date.")
 
@@ -335,18 +426,20 @@ if __name__ == "__main__":
                         help="Retroactively add days_to_earnings, eps_estimate, eps_surprise_prev to existing analyzed CSV")
     parser.add_argument("--add-polymarket", action="store_true",
                         help="Retroactively add pm_up_{strike} / pm_dn_{strike} columns for all Polymarket strikes to existing analyzed CSV")
+    parser.add_argument("--fill-gaps", action="store_true",
+                        help="Retroactively add rows for all calendar dates in the StockTwits range missing from the analyzed CSV (OHLCV filled, no LLM calls)")
     parser.add_argument("--update", action="store_true",
-                        help="Full incremental refresh: fetch new StockTwits → LLM analysis → fetch Polymarket → rebuild pm_* columns")
+                        help="Full incremental refresh: fetch new StockTwits → LLM analysis → fetch Polymarket → rebuild pm_* columns → fetch volume data")
     parser.add_argument("--base-url", type=str, default="http://localhost:1234/v1")
     parser.add_argument("--model", type=str, default="local-model")
-    parser.add_argument("--context-tokens", type=int, default=4096)
-    parser.add_argument("--chars-per-token", type=float, default=3.0,
+    parser.add_argument("--context-tokens", type=int, default=32768)
+    parser.add_argument("--chars-per-token", type=float, default=4.0,
                         help="Chars-per-token estimate for chunking (lower = more conservative)")
     args = parser.parse_args()
 
-    os.makedirs("data", exist_ok=True)
+    os.makedirs("data/analyzed", exist_ok=True)
     symbol = args.symbol.upper()
-    output_path = args.output or f"data/{symbol}_analyzed.csv"
+    output_path = args.output or f"data/analyzed/{symbol}.csv"
 
     if args.update:
         update_all(
@@ -364,6 +457,8 @@ if __name__ == "__main__":
         add_earnings_features(symbol, output_path)
     elif args.add_polymarket:
         add_polymarket_features(symbol, output_path)
+    elif args.fill_gaps:
+        fill_date_gaps(symbol, output_path)
     else:
         run_pipeline(
             symbol=symbol,
