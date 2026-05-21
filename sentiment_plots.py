@@ -7,7 +7,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 # --- 1. Load & clean ---
-ticker = "GLD"
+ticker = "NVDA"
 df = pd.read_csv(f"data/analyzed/{ticker}.csv")
 df["date"] = pd.to_datetime(df["date"])
 df = df.sort_values("date").reset_index(drop=True)
@@ -63,10 +63,23 @@ if not pm_up_cols:
 
 has_pm = bool(pm_up_cols)
 if has_pm:
-    df["pm_mean_up"] = df[pm_up_cols].mean(axis=1)
-    df["pm_mean_dn"] = df[pm_dn_cols].mean(axis=1) if pm_dn_cols else np.nan
-    df_all["pm_mean_up"] = df_all[pm_up_cols].mean(axis=1)
-    df_all["pm_mean_dn"] = df_all[pm_dn_cols].mean(axis=1) if pm_dn_cols else np.nan
+    if "pm_upside_mean" in df.columns:
+        # Use pre-computed aggregate signals stored by --add-polymarket
+        df["pm_mean_up"]     = df["pm_upside_mean"]
+        df["pm_mean_dn"]     = df["pm_downside_mean"]
+        df_all["pm_mean_up"] = df_all["pm_upside_mean"]
+        df_all["pm_mean_dn"] = df_all["pm_downside_mean"]
+        # pm_divergence and net_ip_signal are already columns in df
+    else:
+        # Fallback for CSVs that predate --add-polymarket derived columns
+        df["pm_mean_up"]     = df[pm_up_cols].mean(axis=1)
+        df["pm_mean_dn"]     = df[pm_dn_cols].mean(axis=1) if pm_dn_cols else np.nan
+        df_all["pm_mean_up"] = df_all[pm_up_cols].mean(axis=1)
+        df_all["pm_mean_dn"] = df_all[pm_dn_cols].mean(axis=1) if pm_dn_cols else np.nan
+        df["pm_divergence"]  = df["pm_mean_up"] - df["pm_mean_dn"]
+        df["net_ip_signal"]  = (
+            df[pm_up_cols].diff().mean(axis=1) - df[pm_dn_cols].diff().mean(axis=1)
+        )
 
 # --- Polymarket hourly data (higher resolution for PM panel) ---
 _pm_raw_path = f"data/polymarket/{ticker}.csv"
@@ -247,7 +260,26 @@ def create_unified_dashboard(df, df_all, df_volume, has_volume):
             hovertemplate=_pm_hover_fmt + "  Downside: %{customdata:.3f}<extra></extra>",
         ), secondary_y=True)
 
-        pm_trace_count = 3
+        # UP-DOWN divergence — positive = net bullish bias, negative = net bearish bias
+        fig.add_trace(go.Scatter(
+            x=df["date"], y=df["pm_divergence"],
+            name="PM Divergence (UP−DN)",
+            line=dict(color="rgba(130,60,180,0.9)", width=2.0, dash="dash"),
+            hovertemplate="%{x|%Y-%m-%d}  Divergence: %{y:.3f}<extra></extra>",
+        ), secondary_y=True)
+
+        # IP delta — day-over-day momentum in net directional probability
+        fig.add_trace(go.Bar(
+            x=df["date"], y=df["net_ip_signal"],
+            name="Net IP Signal (Δ)",
+            marker_color=[
+                "rgba(130,60,180,0.55)" if v >= 0 else "rgba(180,60,130,0.55)"
+                for v in df["net_ip_signal"].fillna(0)
+            ],
+            hovertemplate="%{x|%Y-%m-%d}  Net IP Δ: %{y:.4f}<extra></extra>",
+        ), secondary_y=True)
+
+        pm_trace_count = 5
 
         # Volume panel (row 2) — only added when both PM and volume data exist
         vol_trace_count = 0

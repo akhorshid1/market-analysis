@@ -48,12 +48,13 @@ class FridayForecastDataset(Dataset):
     def __init__(self, df: pd.DataFrame, features: List[str], window: int = 21,
                  split: str = 'train', train_val_ratio: float = 0.97,
                  test_ratio: float = 0.1, model_name: str = 'paraphrase-MiniLM-L3-v2',
-                 embeddings: np.ndarray = None, scaler: MinMaxScaler = None,
+                 embeddings: np.ndarray = None, scaler: StandardScaler = None,
                  mlb_themes: MultiLabelBinarizer = None,
                  mlb_mentions: MultiLabelBinarizer = None,
                  min_freq: int = 5,
                  pca: PCA = None,
-                 n_pca_components: int = 32):
+                 n_pca_components: int = 32,
+                 cutoff_date: Optional[pd.Timestamp] = None):
         assert isinstance(df.index, pd.DatetimeIndex)
         assert 'close' in features
         assert split in ('train', 'val', 'test')
@@ -70,19 +71,28 @@ class FridayForecastDataset(Dataset):
         dow = df.index.to_series().dt.dayofweek.to_numpy()
         all_friday_idxs = [i for i, d in enumerate(dow) if d == 4]
 
-        n_total     = len(all_friday_idxs)
-        n_test      = int(n_total * test_ratio)
-        n_train_val = n_total - n_test
-        n_train     = int(n_train_val * train_val_ratio)
+        if cutoff_date is not None:
+            cutoff_ts = pd.Timestamp(cutoff_date)
+            train_end = int(df.index.searchsorted(cutoff_ts))
+            target_idxs = (
+                [i for i in all_friday_idxs if df.index[i] < cutoff_ts]
+                if split == 'train'
+                else [i for i in all_friday_idxs if df.index[i] >= cutoff_ts]
+            )
+        else:
+            n_total     = len(all_friday_idxs)
+            n_test      = int(n_total * test_ratio)
+            n_train_val = n_total - n_test
+            n_train     = int(n_train_val * train_val_ratio)
 
-        target_idxs = {
-            'train': all_friday_idxs[:n_train],
-            'val':   all_friday_idxs[n_train:n_train_val],
-            'test':  all_friday_idxs[n_train_val:],
-        }[split]
+            target_idxs = {
+                'train': all_friday_idxs[:n_train],
+                'val':   all_friday_idxs[n_train:n_train_val],
+                'test':  all_friday_idxs[n_train_val:],
+            }[split]
 
-        # train_end is the row cutoff for fitting scalers/MLBs
-        train_end = all_friday_idxs[n_train - 1] + 1 if n_train > 0 else 1
+            # train_end is the row cutoff for fitting scalers/MLBs
+            train_end = all_friday_idxs[n_train - 1] + 1 if n_train > 0 else 1
 
         # ── Numerical features ────────────────────────────────────────────────
         close_valid = df['close'].notna().to_numpy()
@@ -250,7 +260,7 @@ class MultiTickerFridayForecastDataset(Dataset):
     independently. A ticker one-hot feature is appended to every timestep so the
     model can distinguish tickers.
 
-    Per-ticker MinMaxScalers are fitted on each ticker's own training rows.
+    Per-ticker StandardScalers are fitted on each ticker's own training rows.
     MLBs for themes/mentions are fitted on all tickers' training rows combined.
 
     For split='test', set test_ticker to restrict output to a single ticker.
@@ -267,7 +277,7 @@ class MultiTickerFridayForecastDataset(Dataset):
         test_ratio: float = 0.1,
         model_name: str = 'paraphrase-MiniLM-L3-v2',
         ticker_embeddings: Optional[Dict[str, np.ndarray]] = None,
-        scalers: Optional[Dict[str, MinMaxScaler]] = None,
+        scalers: Optional[Dict[str, StandardScaler]] = None,
         mlb_themes: Optional[MultiLabelBinarizer] = None,
         mlb_mentions: Optional[MultiLabelBinarizer] = None,
         min_freq: int = 5,
@@ -341,7 +351,7 @@ class MultiTickerFridayForecastDataset(Dataset):
         }
         self.ticker_embeddings = ticker_embeddings
 
-        # ── Per-ticker MinMaxScalers ──────────────────────────────────────────
+        # ── Per-ticker StandardScalers ──────────────────────────────────────────
         if scalers is not None:
             self.scalers = scalers
         else:

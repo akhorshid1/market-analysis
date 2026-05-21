@@ -5,8 +5,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-device = torch.device('mps')
-
 class iTransformerModel(nn.Module):
     def __init__(self, configs):
         super(iTransformerModel, self).__init__()

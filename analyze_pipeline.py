@@ -261,18 +261,36 @@ def add_polymarket_features(symbol: str, output_path: str, pm_path: str = None):
     pm_wide.index = pd.DatetimeIndex(pm_wide.index)
     pm_wide.columns.name = None
 
-    # Drop all existing pm_* columns then join fresh
+    # Drop all existing pm_* columns and derived signals, then join fresh
     old_pm = [c for c in analyzed.columns if c.startswith("pm_")]
-    analyzed.drop(columns=old_pm, inplace=True)
+    old_derived = [c for c in ["net_ip_signal"] if c in analyzed.columns]
+    analyzed.drop(columns=old_pm + old_derived, inplace=True)
     analyzed = analyzed.join(pm_wide, how="left")
 
     up_cols = sorted(c for c in pm_wide.columns if c.startswith("pm_up_"))
     dn_cols = sorted(c for c in pm_wide.columns if c.startswith("pm_dn_"))
 
+    # Derived aggregate signals — computed on the full date-sorted index so
+    # diffs are between consecutive calendar days (matches the CSV row order)
+    analyzed.sort_index(inplace=True)
+    if up_cols:
+        analyzed["pm_upside_mean"] = analyzed[up_cols].mean(axis=1)
+    if dn_cols:
+        analyzed["pm_downside_mean"] = analyzed[dn_cols].mean(axis=1)
+    if up_cols and dn_cols:
+        analyzed["pm_divergence"] = analyzed["pm_upside_mean"] - analyzed["pm_downside_mean"]
+        # Per-strike diff so expiring/entering strikes don't pollute the mean
+        analyzed["net_ip_signal"] = (
+            analyzed[up_cols].diff().mean(axis=1)
+            - analyzed[dn_cols].diff().mean(axis=1)
+        )
+
     analyzed.to_csv(output_path)
     filled  = pm_wide.notna().any(axis=1).sum()
-    print(f"Added {len(pm_wide.columns)} Polymarket columns to {output_path} "
-          f"({filled} days with data).")
+    n_derived = sum(c in analyzed.columns for c in
+                    ["pm_upside_mean", "pm_downside_mean", "pm_divergence", "net_ip_signal"])
+    print(f"Added {len(pm_wide.columns)} Polymarket strike columns + {n_derived} derived signals "
+          f"to {output_path} ({filled} days with data).")
     print(f"  UP  strikes ({len(up_cols)}): {[c.split('_')[-1] for c in up_cols]}")
     print(f"  DOWN strikes ({len(dn_cols)}): {[c.split('_')[-1] for c in dn_cols]}")
 

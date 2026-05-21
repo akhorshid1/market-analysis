@@ -190,11 +190,15 @@ python analyze_pipeline.py --symbol GLD --update         # full incremental refr
 
 **`fill_date_gaps` (`--fill-gaps`)** — finds calendar dates in the StockTwits date range that are absent from the analyzed CSV and inserts them with OHLCV-only data (no LLM columns). Raw OHLCV stays NaN on non-trading days; only `previous_return`, `volatility`, and `close_lag` are forward-filled. Use this to retroactively patch existing CSVs after switching to the full-date-spine preprocessing.
 
-**`add_polymarket_features`** reads `data/polymarket/{symbol}.csv` and appends one column per strike to the analyzed CSV:
+**`add_polymarket_features`** reads `data/polymarket/{symbol}.csv` and appends per-strike columns plus four derived aggregate signals to the analyzed CSV:
 - `pm_up_{strike}` — daily-averaged implied probability for UP (reach/HIGH) markets at that strike
 - `pm_dn_{strike}` — daily-averaged implied probability for DOWN (dip/LOW) markets at that strike
+- `pm_upside_mean` — mean IP across all active UP strikes on each day
+- `pm_downside_mean` — mean IP across all active DOWN strikes on each day
+- `pm_divergence` — `pm_upside_mean − pm_downside_mean`; positive = net bullish bias
+- `net_ip_signal` — per-strike IP delta: `Δpm_up_*.mean − Δpm_dn_*.mean`; captures day-over-day momentum. Uses per-strike diffs so expiring/entering strikes don't contaminate the aggregate.
 
-Strike values come from the dollar amount in each market's question title (e.g. `pm_up_3000`, `pm_dn_2800`). All existing `pm_*` columns are dropped and rebuilt from scratch on every run.
+Strike values come from the dollar amount in each market's question title (e.g. `pm_up_3000`, `pm_dn_2800`). All existing `pm_*` columns and `net_ip_signal` are dropped and rebuilt from scratch on every run.
 
 **`update_all` (`--update`)** — full incremental refresh in five steps:
 1. Fetch new StockTwits messages (`method="new"`)
@@ -213,7 +217,7 @@ Two dashboards share the same data model. Both read `data/analyzed/{ticker}.csv`
 1. **Price & Sentiment** — candlestick + full-height sentiment background (green/red/amber/grey per day including non-trading days) + message volume. Hover shows the LLM summary.
 2. **Lag Correlation** — Pearson correlation between message volume / LLM sentiment and returns at lags −7 to +7 days.
 3. **Return by Sentiment** — next-day return distribution (box plots) grouped by LLM sentiment label.
-4. **Polymarket** *(shown only when `pm_*` columns exist)* — upper panel: mean upside/downside implied probability at hourly resolution (loaded from `data/polymarket/{ticker}.csv` when available, falling back to daily), overlaid on the close price line (dual y-axis). Lower panel *(shown when `data/polymarket_volume/{ticker}.csv` exists)*: `net_flow_up/dn` bars and `trade_count_up/dn` lines (secondary y-axis).
+4. **Polymarket** *(shown only when `pm_*` columns exist)* — upper panel: mean upside/downside implied probability at hourly resolution (loaded from `data/polymarket/{ticker}.csv` when available, falling back to daily), overlaid on the close price line (dual y-axis). Also shows **PM Divergence (UP−DN)** as a dashed line and **Net IP Signal (Δ)** as bars on the same secondary axis — both computed on trading-day closes from the analyzed CSV. Lower panel *(shown when `data/polymarket_volume/{ticker}.csv` exists)*: `net_flow_up/dn` bars and `trade_count_up/dn` lines (secondary y-axis).
 5. **Rolling Correlation** — Plotly only; not present in the TradingView dashboard.
 
 Configure the ticker by setting `ticker = "XLE"` (or any symbol) at the top of either file.
@@ -253,6 +257,7 @@ python sentiment_plots_tv.py --serve --port 9000  # custom port (default 8765)
 - ISO week grouping ensures X never leaks within-week data
 - Scaler, `mlb_themes`, `mlb_mentions`, `pca` all fitted on training rows only — pass from train split to val/test for consistent encoding
 - `min_freq` (default 5) prunes OHE vocabulary to categories appearing ≥ N times in training data, ignoring unseen val/test categories
+- **`cutoff_date`** (optional) — when provided, overrides ratio-based splitting: train = all Fridays before cutoff, val = Fridays on/after cutoff. Used by walk-forward evaluation to build per-fold datasets.
 - **OHLCV validity mask** — 5 binary columns (`open, high, low, close, volume`): 1 = observed trading day, 0 = imputed zero (non-trading day). Exposed as `self.n_ohlcv_mask` (always 5).
 - **Polymarket validity mask** — 8 binary columns (`pm_up1..pm_up4, pm_dn1..pm_dn4`): 1 = Polymarket probability observed for that day, 0 = NaN/missing. Missing pm columns (tickers without Polymarket data) are all-zero in both values and mask. Exposed as `self.n_pm_mask` (always 8). Uses `df.reindex(columns=PM_COLS)` — independent of the named `pm_up_{strike}` columns in the analyzed CSV.
 - **SBERT embeddings** — `llm_summary` encoded with `paraphrase-MiniLM-L3-v2` (384-dim), then compressed to 32 dims via PCA fitted on training rows only. PCA weights saved as `pca.joblib` in the model dir.
@@ -269,15 +274,21 @@ python train.py --symbols GLD
 python train.py --symbols GLD --window 21 --epochs 50 --batch_size 64 --model_type itransformer
 python train.py --symbols GLD AAPL NVDA     # multi-ticker training
 python train.py --symbols GLD --model_type cnn --lr 0.0001 --min_freq 10
+python train.py --symbols GLD --walk-forward                        # walk-forward evaluation
+python train.py --symbols GLD --walk-forward --wf-start-date 2026-01-01 --epochs 20
 ```
 
 Key flags: `--symbols` (one or more tickers), `--window` (default 21 ≈ 1 month), `--train_val_ratio` (default 0.9), `--test_ratio` (default 0.1), `--model_type` (`itransformer`/`cnn`), `--min_freq` (default 5), `--batch_size` (default 32), `--epochs` (default 10).
 
 `llm_sentiment` is encoded numerically as `sent_num` (`bullish=1, mixed=0.5, neutral=0, bearish=-1`) and included in `FEATURES`.
 
-`FEATURES` = `open, high, low, close, volume, previous_return, volatility, bullish, bearish, bull_ratio, message_volume, close_lag, sent_num`. Polymarket columns are not in `FEATURES`; they appear only in the validity mask.
+`FEATURES` = `open, high, low, close, volume, previous_return, volatility, bullish, bearish, bull_ratio, message_volume, close_lag, sent_num, pm_upside_mean, pm_downside_mean, pm_divergence, net_ip_signal`.
 
 Each run saves to `models/experiment_N/`: weights `.pth`, `scaler.joblib` (single-ticker) or `scalers.joblib` (multi-ticker), `mlb_themes.joblib`, `mlb_mentions.joblib`, `pca.joblib`, configs `.json`, arguments `.json`, loss plot `.png`. For multi-ticker runs, `tickers.json` lists the training tickers. The exact CLI command is printed at the start of each run for reproducibility.
+
+**Walk-forward evaluation (`--walk-forward`)** — single-ticker only. For each Friday on or after `--wf-start-date` (default `2026-03-01`), trains a fresh model on all data up to that Friday, then does a single forward pass on the following week to record a prediction. No per-epoch validation — the model trains straight through, then evaluates once at the end of each fold. Outputs:
+- `walk_forward_results.csv` — columns: `week_start, date, pred_return, actual_return, hl_range, last_close`
+- `walk_forward_plot.png` — actual return (black line + HL band) vs predicted return (red scatter), with aggregate MAE / direction accuracy / correlation in the title
 
 ### Evaluation (`evaluate.ipynb`)
 Loads a saved experiment, runs **MC Dropout** probabilistic inference on train and val splits, prints MAE/RMSE/correlation/direction-accuracy, and plots results with Friday dates on the x-axis. Set `MODEL_DIR` and `SYMBOL` at the top of the notebook.
